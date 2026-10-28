@@ -5,7 +5,7 @@
 ## 分支约定
 
 - `personal`：默认使用分支，包含个人修改。
-- `upstream-release`：已接纳的官方稳定版基线，当前 v2.92.0。
+- `upstream-release`：已接纳的官方稳定版基线，当前 v2.93.0。
 - `origin`：自己的 GitHub 仓库。
 - `upstream`：官方仓库，只拉取；本机已禁用向官方推送。
 
@@ -58,3 +58,11 @@ git push origin personal upstream-release
 
 只保存源码、测试和维护说明，不上传 .opencodex/.codex 运行目录、登录凭据、密钥、对话、日志、用量数据或本机备份。
 GitHub Actions 默认关闭，避免继承官方发布和部署流程。需要自己的 CI 时另行配置。
+
+## v2.93.0 同步记录（2026-10-28）
+
+从官方稳定标签 v2.93.0 合并，保留用量脉冲和 xAI include 过滤；调整结构文档位置以符合新版行数上限。
+使用 Bun 1.4.4 运行 xai-include、openai-responses-passthrough、test-layout、test-layout-tooling：216 通过，0 失败。
+用量脉冲数据测试：3 通过，0 失败；根 TypeScript、GUI 国际化、GUI 构建、结构检查、隐私扫描及文档站构建通过。
+自动依赖图选择测试因运行范围较大而主动终止，使用上述明确测试文件验证个人修改；未宣称全套测试通过。
+部署产物从本分支执行 prepare-package 和 npm pack 生成，本机安装前保留旧版完整备份。

@@ -1,10 +1,5 @@
 # Responses Wire Shapes
 
-Personal xAI compatibility: `src/adapters/openai-responses/xai-include.ts` removes only
-`output.encrypted_content` from the top-level `include` array on exact xAI Responses destinations.
-It preserves other selectors and caller-owned input. OpenAI and unrelated gateways remain unchanged.
-`tests/adapters/openai/xai-include.test.ts` covers destination isolation and copy-on-write filtering.
-
 ## Client rate-limit retry advice
 
 With a valid delay, `src/bridge/internal.ts` maps typed HTTP 429 `rate_limit_error` codes `resource_exhausted`, `rate_limit_exceeded`, and `slow_down` to `rate_limit_exceeded`. `src/lib/retry-delay.ts` formats typed and message-only rate-limit advice with the longest lower bound first; competing original hints are retained under an explicit provider-detail label. Other explicit verdicts, proxy replay budgets and event ordering are unchanged. Signed Anthropic progress follows the [progress-update contract](../providers/anthropic-progress.md). This creates no reasoning/history item; client retry policy, Grok HTTP status and combo preflight stay intact.
@@ -65,7 +60,7 @@ string on this wire instead of the numeric `thinking_budget` the Chat wire appli
 stays unpinned. `tests/providers/alibaba-token-plan-wire-defaults.test.ts` covers the pins and the
 replay flag.
 
-Trusted custom Responses relays may opt into `preserveResponsesInputItemIds` and `preserveResponsesMessageMetadata` for launcher replay (#6220). Ordinary destinations still strip IDs when `store: false` and private `internal_chat_message_metadata_passthrough`; xAI custom-call ID repair remains active.
+Trusted custom Responses relays may opt into `preserveResponsesInputItemIds` and `preserveResponsesMessageMetadata` for launcher replay (#6220). Ordinary destinations still strip IDs when `store: false` and private `internal_chat_message_metadata_passthrough`; xAI custom-call ID repair remains active. Personal compatibility in `src/adapters/openai-responses/xai-include.ts` removes only `output.encrypted_content` from top-level `include` on exact xAI destinations, preserving other selectors and caller-owned input; `tests/adapters/openai/xai-include.test.ts` covers filtering and destination isolation.
 Google metadata follows the [destination-scoped replay projection](../providers/google.md#google-tool-call-thought-signature-replay).
 
 xAI keeps `openai-chat` provider-wide; Grok 4.5/4.6/4.7 subscription Responses default to native `openai-responses`, retaining namespace, hosted-search and reasoning-replay normalization. The reserved `xai` OAuth transport is name-pinned
