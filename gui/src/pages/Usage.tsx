@@ -16,6 +16,7 @@ import { SectionTabs } from "../components/section-tabs";
 import { sectionAnchorId } from "../section-anchors";
 import { parseUsageTimeRange, type UsageRangeError, type UsageTimeWindow } from "../usage-time-range";
 import UsageCompanionView from "./usage-companion-view";
+import { UsageCostSummary } from "../components/usage-cost-summary";
 import { readUsageTab, selectUsageTab, usageTabKeyDown } from "./usage-tab-keydown";
 
 type Range = "all" | "30d" | "7d";
@@ -505,20 +506,6 @@ function UsageSummaryCards({
         <span className="stat-value mono usage-cost-value">{hasThroughput(summary.throughputTokensPerSec) ? summary.throughputTokensPerSec.toFixed(1) : t("usage.unavailable")}</span>
         <span className="muted text-caption">{throughputTitle(summary, t)}</span>
       </div>
-      {summary.estimatedCostUsd !== undefined && (
-        <div className="usage-cost-row" role="note">
-          <span className="muted">{t("usage.cost.total")}</span>
-          <span className="stat-value mono usage-cost-value">
-            {formatUsdEstimate(summary.estimatedCostUsd, locale)}
-          </span>
-          <span className="muted text-caption">{t("usage.cost.disclaimer")}</span>
-          {((summary.unpricedRequests ?? 0) + (summary.unmeteredRequests ?? 0)) > 0 && (
-            <span className="muted text-caption">
-              {t("usage.cost.unpricedNote").replace("{count}", String((summary.unpricedRequests ?? 0) + (summary.unmeteredRequests ?? 0)))}
-            </span>
-          )}
-        </div>
-      )}
     </>
   );
 }
@@ -1007,6 +994,7 @@ function UsageWorkspaceBody({
       body: data ? (
         <>
           <UsageSummaryCards summary={data.summary} activeDays={activeDays} locale={locale} t={t} />
+          <UsageCostSummary summary={data.summary} providers={data.providers} />
           <UsageHeatmapPanel range={range} heatmap={heatmap} weekBars={weekBars} locale={locale} t={t} />
         </>
       ) : null,

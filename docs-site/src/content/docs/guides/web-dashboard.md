@@ -207,6 +207,7 @@ on. **Logs** works the same way with `#logs` and `#logs/debug`. An older `#provi
 bookmark now lands on `#providers`.
 
 Cost values in **Logs** and **Usage** are API list-price equivalents calculated from reported tokens.
+The personal edition adds an estimated-cost panel to the Usage overview: the current filtered total in USD, average per priced request, pricing coverage and provider cost bars. Unknown prices and missing token usage are excluded explicitly; the average uses priced requests only. These estimates are not subscription charges or billing receipts.
 For a custom usage interval, the server must confirm the exact requested start and end times.
 If an older running proxy does not support those bounds, the dashboard and CLI reject its report;
 upgrade and restart that proxy before retrying. Resetting a manual model price affects only that
