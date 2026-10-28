@@ -1,4 +1,5 @@
 import { DashboardOverviewHead } from "./dashboard-overview-head";
+import { UsagePulse } from "../components/usage-pulse";
 import { DashboardOverviewPanels } from "./dashboard-overview-panels";
 import FallbackPanel from "../components/FallbackPanel";
 import type { useDashboardData } from "./use-dashboard-data";
@@ -8,6 +9,7 @@ type Dash = ReturnType<typeof useDashboardData>;
 export function DashboardOverviewSection({ readOnly = false, ...d }: Dash & { readOnly?: boolean }) {
   return (
     <div className="dash-overview-stack">
+      <UsagePulse apiBase={d.apiBase} />
       <DashboardOverviewHead {...d} />
       <DashboardOverviewPanels {...d} />
       {/* A Remote Link Child shows its Home's settings; they are changed on the Home. */}
