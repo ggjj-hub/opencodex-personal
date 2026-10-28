@@ -9,6 +9,14 @@ settings, and request traffic.
 
 ## Opening it
 
+### Personal build
+
+The personal branch adds Usage Pulse to the overview: Today/7d/30d, request/token trends,
+model token shares, measurement coverage and 60-second refresh using the existing usage API.
+Personal builds also filter the rejected `output.encrypted_content` include selector only
+for xAI Responses destinations. Other selectors and OpenAI traffic are preserved.
+See the repository's PERSONAL.md for upstream merge and verification instructions.
+
 ```bash
 ocx gui
 ```
