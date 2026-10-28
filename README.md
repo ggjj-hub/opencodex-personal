@@ -1,3 +1,7 @@
+> **个人维护版 / Personal edition** — 基于官方 v2.92.0，保留用量脉冲和 Grok 参数兼容修复。
+> 默认分支 `personal`，官方基线 `upstream-release`。更新与验证流程见 [PERSONAL.md](PERSONAL.md)。
+> 原项目署名和 LICENSE 保留；下方 npm 安装说明指向官方版本，不会自动包含个人修改。
+
 <p align="center">
   <img src="assets/banner.png" alt="opencodex — universal provider proxy for Codex, Claude Code, Claude Desktop and Grok Build" width="100%">
 </p>
