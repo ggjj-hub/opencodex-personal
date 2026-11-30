@@ -318,6 +318,12 @@ bookmark now lands on `#providers`.
 
 Cost values in **Logs** and **Usage** are API list-price equivalents calculated from reported tokens.
 The personal edition adds an estimated-cost panel to the Usage overview: the current filtered total in USD, average per priced request, pricing coverage and provider cost bars. Unknown prices and missing token usage are excluded explicitly; the average uses priced requests only. These estimates are not subscription charges or billing receipts.
+An OpenAI Ultrafast request uses the published Ultrafast multiple of the Standard rate for its
+model and request date, in place of the Priority premium. An authoritative tier in the upstream
+response decides the price, so an authoritative Standard response keeps the Standard price, and so
+does an explicit refusal of Ultrafast. Only when the response neither reports an authoritative tier
+nor refuses does the price follow the Ultrafast tier the proxy sent, and **Logs** marks that value
+as an estimate. A tier that was only requested keeps the Standard price.
 For a **Logs** Combo that mixes credit and token charges, `≥` means at least one token-priced
 attempt has a known lower bound and every other token-priced attempt is either a known lower
 bound or has a non-estimated amount with observed cache detail.
