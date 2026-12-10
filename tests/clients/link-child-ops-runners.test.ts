@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { APPLY_GRACE_MS, APPLY_MUTATION_BOUND_MAX_MS, CLOCK_SKEW_HINT, LAUNCHER_HINT, POST_UPDATE_SYNC_RETRY_MS, postUpdateSyncHint, runObserveItem, syncSkipHint, runRestartCodexItem, runSyncItem, runUpdateItem,
   UNCERTAIN_RECOVERY_WINDOW_MS } from "../../src/link/child-ops-runners";
+import { debChildUpdateHint } from "../../src/update/deb-ownership";
 import type { ChildOpsEnv, ChildRestart, ChildTrigger, ItemRunner } from "../../src/link/child-ops-types";
 import type { ChildObservation } from "../../src/link/child-observations";
 import type { ObserveOutcome } from "../../src/link/child-observe";
@@ -308,9 +309,10 @@ describe("update runner", () => {
     makeEnv(ssh, { observe: async () => outcome, ...overrides });
   const ok = () => fakeSsh({ sync: [SYNCED], apply: [applied(0)] });
 
-  test("an ephemeral record is unsupported with no SSH", async () => {
+  // A manual update of an ephemeral record replants (tests/clients/link-child-fleet-recognition.test.ts); the sweep never does.
+  test("an automatic update of an ephemeral record is unsupported with no SSH", async () => {
     const ssh = fakeSsh();
-    expect(await run(runUpdateItem, record({ childKind: "ephemeral" }), job("update"), makeEnv(ssh).env)).toEqual({ state: "unsupported", reason: "ephemeral" });
+    expect(await run(runUpdateItem, record({ childKind: "ephemeral" }), job("update", "none", "auto"), makeEnv(ssh).env)).toEqual({ state: "unsupported", reason: "ephemeral" });
     expect(ssh.calls).toEqual([]);
   });
 
@@ -340,7 +342,8 @@ describe("update runner", () => {
     ["GOAT", plan({ installKind: "goat", updateRoute: "owner-action", updateReason: "goat" }), { state: "owner-action", reason: "goat" }],
     ["launcher-node-missing", plan({ installKind: "npm", updateRoute: "owner-action", updateReason: "launcher-node-missing" }),
       { state: "owner-action", reason: "launcher-node-missing", hint: LAUNCHER_HINT }],
-    ["desktop request", plan({ installKind: "desktop-app", updateRoute: "desktop-request", updateReason: "desktop-app-owned" }), { state: "owner-action", reason: "desktop-app" }],
+    ["deb-managed", plan({ installKind: "standalone", updateRoute: "owner-action", updateReason: "deb-managed" }),
+      { state: "owner-action", reason: "deb-managed", hint: debChildUpdateHint("2.100.0") }],
     ["update in flight", plan({ updateInFlight: true }), { state: "busy", reason: "update-in-flight" }],
   ] as const)("%s sends no apply", async (_name, classification, expected) => {
     const ssh = ok();

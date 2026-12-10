@@ -1,7 +1,8 @@
 import { findLiveProxy, proveLiveProxyOwnedByHome, proxyIdentityAt, SERVICE_STOP_LIVENESS } from "../server/proxy-liveness";
 import { existsSync, unlinkSync } from "node:fs";
-import { durableBunRuntime, type DurableBunRuntime } from "../lib/bun-runtime";
-import { assertSelectedRuntimeWritable, type RuntimePreflightDeps } from "../lib/bun-runtime-preflight";
+import type { DurableBunRuntime } from "../lib/bun-runtime";
+import { admitServiceRuntime, type RuntimePreflightDeps } from "../lib/bun-runtime-preflight";
+import { selectServiceRuntime } from "./desktop-runtime";
 import { getConfigDir } from "../config";
 import { readPid, readRuntimePort, removePid, removeRuntimePort, verifyPidIdentity } from "../config/process-state";
 import { isWslRuntime } from "../codex/home";
@@ -13,7 +14,8 @@ import { diagnoseService } from "./diagnostics";
 import { assertServiceEnvironmentMatchesInstall } from "./guards";
 import { runLaunchctl, launchdEvictionTargets, launchctlBootoutBenign, probeLaunchdLoadState, installLaunchd, startLaunchd, stopLaunchd, statusLaunchd, uninstallLaunchd } from "./launchd";
 import { assertSchedulerRegistrationBeforeStart } from "./repair";
-import { SERVICE_MANAGED_ENV, TASK, plistPath, removeServiceInstallStateRecords, writeServiceInstallState } from "./state";
+import { SERVICE_MANAGED_ENV, TASK, plistPath, preferredWindowsLauncherExtension, preferredWindowsLauncherPath, removeServiceInstallStateRecords, writeServiceInstallState } from "./state";
+import type { WindowsLauncherExtension } from "./windows-scheduler-launcher";
 import type { ServiceBackend } from "./state";
 import { unitPath, isSystemd, installSystemd, startSystemd, stopSystemd, statusSystemd, uninstallSystemd, systemdServiceInstallCleanupOps } from "./systemd";
 import { writeWindowsSchedulerAssets, stageWindowsSchedulerRegistrationXml, removeWindowsSchedulerRegistrationStage, registerFreshWindowsSchedulerTask, recordWindowsSchedulerOwnership, removeNativeWindowsServiceForScheduler, commitWindowsInstall, commitWindowsNativeInstall, type WindowsServiceInstallDeps, startWindows, isWindowsSchedulerEndBenign, stopWindows, statusWindows, statusWindowsXml, uninstallWindows } from "./windows-ops";
@@ -526,6 +528,7 @@ export async function prepareServiceInstall(
       const partB = await (deps.windowsPartB ?? confirmWindowsServiceStop)({
         port: target?.endpoint?.port ?? stopPort,
         remainingMs: windowsStopRemainingMs(),
+        schedulerInstall: requestedBackend === "scheduler",
       });
       if (partB.outcome !== "freed") {
         throw new Error(`The service port is not free after the stop; nothing was published or started. ${describeWindowsPartB(partB)}`);
@@ -566,9 +569,10 @@ export async function installServiceSafely(
 ): Promise<void> {
   const latch = deps.supervisionLatch ?? createSupervisionLatch();
   assertNoDesktopSupervision(deps.inspectSupervision, latch);
-  const runtime = Object.freeze({ ...(deps.selectRuntime ?? durableBunRuntime)() });
+  // On Windows a usable OpenCodex Desktop's ocx.exe becomes the scheduler runtime (#8938).
+  const selected = Object.freeze({ ...(deps.selectRuntime ?? (() => selectServiceRuntime(requestedBackend)))() });
   const configDir = (deps.configDir ?? getConfigDir)();
-  (deps.assertRuntimeWritable ?? assertSelectedRuntimeWritable)(runtime, configDir, { platform: deps.platform, rootWasAbsent: !existsSync(configDir) });
+  const runtime = admitServiceRuntime(selected, configDir, { platform: deps.platform, rootWasAbsent: !existsSync(configDir) }, deps.assertRuntimeWritable);
   const prepared = await prepareServiceInstall(requestedBackend, { ...deps, supervisionLatch: latch });
   assertNoDesktopSupervision(deps.inspectSupervision, latch);
   await install(runtime);
@@ -585,12 +589,13 @@ export interface FreshWindowsSchedulerInstallDeps extends RuntimePreflightDeps {
   allowUac?: boolean;
   inspectSupervision?: SupervisionInspector;
   supervisionLatch?: SupervisionLatch;
-  stageRegistrationXml?: (attemptNonce: string) => string;
+  selectLauncherExtension?: () => WindowsLauncherExtension;
+  stageRegistrationXml?: (attemptNonce: string, extension: WindowsLauncherExtension) => string;
   register?: (xmlPath: string, attemptNonce: string, options: { allowUac: boolean }) => Promise<void>;
   recordOwnership?: () => boolean;
   prepare?: () => Promise<ServiceInstallPreparationResult | void>;
   removeNativeService?: () => void;
-  publishAssets?: (runtime: DurableBunRuntime) => void;
+  publishAssets?: (runtime: DurableBunRuntime, extension: WindowsLauncherExtension) => void;
   verifyBeforeRun?: (attemptNonce: string) => void | Promise<void>;
   /** Reads the newly registered task; empty or throwing reads are retried before rollback. */
   readSchedulerXml?: () => string;
@@ -616,8 +621,11 @@ export async function installFreshWindowsSchedulerSafely(
   const latch = deps.supervisionLatch ?? createSupervisionLatch();
   assertNoDesktopSupervision(deps.inspectSupervision, latch);
   const allowUac = deps.allowUac === true;
-  const stage = deps.stageRegistrationXml ?? stageWindowsSchedulerRegistrationXml;
-  const register = deps.register ?? registerFreshWindowsSchedulerTask;
+  // Pin one action for the transaction: optional Windows components can change during UAC or preparation.
+  const launcherExtension = (deps.selectLauncherExtension ?? preferredWindowsLauncherExtension)();
+  const launcher = preferredWindowsLauncherPath(launcherExtension);
+  const stage = deps.stageRegistrationXml ?? ((nonce, extension) => stageWindowsSchedulerRegistrationXml(nonce, { launcherExtension: extension }));
+  const register = deps.register ?? ((path, nonce, options) => registerFreshWindowsSchedulerTask(path, nonce, { ...options, launcherExtension }));
   const recordOwnership = deps.recordOwnership ?? recordWindowsSchedulerOwnership;
   const prepare = deps.prepare ?? (() => prepareServiceInstall("scheduler", {
     inspectSupervision: deps.inspectSupervision, supervisionLatch: latch,
@@ -629,7 +637,7 @@ export async function installFreshWindowsSchedulerSafely(
       deps.readSchedulerXml ?? statusWindowsXml,
       deps.settleSchedulerRead ?? settleDelay,
       liveXml => (
-        windowsTaskRegistrationHealthy(liveXml)
+        windowsTaskRegistrationHealthy(liveXml, undefined, launcher)
         && windowsTaskRegistrationOwnedByAttempt(liveXml, nonce)
       ),
       "The fresh Task Scheduler registration changed before start; it was preserved and not run.",
@@ -647,11 +655,11 @@ export async function installFreshWindowsSchedulerSafely(
   const attemptNonce = randomUUID();
   const configDir = (deps.configDir ?? getConfigDir)();
   const configRootWasAbsent = !existsSync(configDir);
-  const runtime = Object.freeze({ ...(deps.selectRuntime ?? durableBunRuntime)() });
+  let runtime: DurableBunRuntime = Object.freeze({ ...(deps.selectRuntime ?? (() => selectServiceRuntime("scheduler")))() });
   let registered = false;
   let started = false;
   try {
-    stagedXml = stage(attemptNonce);
+    stagedXml = stage(attemptNonce, launcherExtension);
     await register(stagedXml, attemptNonce, { allowUac });
     registered = true;
     assertNoDesktopSupervision(deps.inspectSupervision, latch);
@@ -668,11 +676,11 @@ export async function installFreshWindowsSchedulerSafely(
         + "aborting before service-manager cleanup or asset publication.",
       );
     }
-    (deps.assertRuntimeWritable ?? assertSelectedRuntimeWritable)(runtime, configDir, { platform: deps.platform, rootWasAbsent: false });
+    runtime = admitServiceRuntime(runtime, configDir, { platform: deps.platform, rootWasAbsent: false }, deps.assertRuntimeWritable);
     const prepared = await prepare();
     assertNoDesktopSupervision(deps.inspectSupervision, latch);
     removeNativeService();
-    publishAssets(runtime);
+    publishAssets(runtime, launcherExtension);
     await verifyBeforeRun(attemptNonce);
     assertNoDesktopSupervision(deps.inspectSupervision, latch);
     runTask();
