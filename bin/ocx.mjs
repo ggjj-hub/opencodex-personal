@@ -17,7 +17,7 @@ import { acquireSyncGuard, staleUpdateMarkerHint } from "../src/update/sync-upda
 import { desktopCliRecordPath } from "../src/lib/desktop-cli-record.mjs";
 import { STOP_HISTORY_INCOMPLETE_EXIT_CODE } from "../src/update/stop-contract.mjs";
 import { probeProxyEndpoint, probeProxyLiveness } from "../src/update/proxy-liveness-probe.mjs";
-import { decidePostStopUpdate } from "../src/update/stop-decision.mjs";
+import { decidePostStopUpdate, stopFailedWithProxyDown, stoppedProxyGuidance } from "../src/update/stop-decision.mjs";
 import { createUpdateServiceHomePolicy, isUpdateHomeProbe, parseUpdateWorkerHome, UPDATE_HOME_LAUNCHER_PROTOCOL, UPDATE_PACKAGE_ONLY_EXIT_CODE, UPDATE_PACKAGE_ONLY_PROTOCOL_VERSION } from "../src/update/service-home-policy.mjs";
 import { probeUpdateServiceHome, supportsUpdateHomeProbe, updateHomeProbeEnvironment } from "../src/update/service-home-probe.mjs";
 import {
@@ -90,6 +90,10 @@ const PKG = "@bitkyc08/opencodex";
 const dashboardStopToken = takeDashboardStopToken(process.argv, process.platform);
 const UPDATE_RECOVERY_READY_MS = 30_000;
 const UPDATE_RECOVERY_POLL_MS = 100;
+// The updated launcher's `ocx status --json` is the full diagnostic (service, Codex, logins). A slow
+// Windows host measured it at 19.6 s idle, and longer while a just-repaired proxy starts, so a 20 s
+// cap called a serving service unverified (#9270). Still bounded: a read that hangs ends here.
+const UPDATED_STATUS_PROBE_MS = 60_000;
 const UPDATE_RECOVERY_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 try {
   process.cwd();
@@ -472,7 +476,7 @@ async function runPackageManagerSelfUpdate(manager, child) {
     try {
       const st = probeSpawnSync(process.execPath, [launcherPath, "status", "--json"], {
         encoding: "utf8",
-        timeout: 20_000,
+        timeout: UPDATED_STATUS_PROBE_MS,
         windowsHide: true,
       });
       if (st.status !== 0 || typeof st.stdout !== "string" || !st.stdout.trim()) return null;
@@ -731,7 +735,7 @@ async function runPackageManagerSelfUpdate(manager, child) {
         try {
           const st = probeSpawnSync(process.execPath, [postUpdateLauncher, "status", "--json"], {
             encoding: "utf8",
-            timeout: 20_000,
+            timeout: UPDATED_STATUS_PROBE_MS,
             windowsHide: true,
           });
           if (st.status === 0 && typeof st.stdout === "string" && st.stdout.trim()) {
@@ -969,6 +973,7 @@ async function runPackageManagerSelfUpdate(manager, child) {
       // The same decision the Bun updater makes, from the same module (#3008). Absent PID and
       // runtime files are weak evidence, so the captured endpoint is asked; "unknown" aborts
       // because a silent listener is exactly the state where replacing files is dangerous.
+      const postStopLiveness = probeProxyLiveness(bakePort, bakeHostname);
       const decision = decidePostStopUpdate({
         status: stopRes.status,
         hasRuntimeState: stillHasRuntimeState,
@@ -976,7 +981,7 @@ async function runPackageManagerSelfUpdate(manager, child) {
         // (there is nothing left to stop), so a pre-stop check alone let the retry install
         // over a teardown that never ran.
         teardownOutstanding: hasPendingTeardownIn(readdirSync, configDir()),
-        liveness: probeProxyLiveness(bakePort, bakeHostname),
+        liveness: postStopLiveness,
       });
       const historyOnlyStop = decision.reason === "history-only";
       if (!decision.proceed) {
@@ -987,8 +992,15 @@ async function runPackageManagerSelfUpdate(manager, child) {
         } else console.error(decision.reason === "proxy-unknown"
           ? `opencodex: could not confirm the proxy on ${bakeHostname}:${bakePort} is stopped; aborting the update. Run 'ocx stop' and retry.`
           : "opencodex: could not stop the running proxy; aborting the update. Run 'ocx stop' and retry.");
+        // #9273: the stop failed after the proxy stopped answering. Nothing restarts it here (a
+        // dead endpoint does not prove the manager will not), so say it is down and how to recover.
+        // The dashboard withholds this output, so the same fact also rides on its stop marker.
+        const proxyDown = stopFailedWithProxyDown(decision, postStopLiveness) ? (serviceWasInstalled ? "service" : "direct") : null;
+        if (proxyDown) {
+          console.error("opencodex: " + stoppedProxyGuidance({ hostname: bakeHostname, port: bakePort, serviceInstalled: serviceWasInstalled }));
+        }
         releaseUpdateLease();
-        const marker = decision.reason === "stop-failed" && dashboardStopMarker(dashboardStopToken, stopRes);
+        const marker = (decision.reason === "stop-failed" || proxyDown) && dashboardStopMarker(dashboardStopToken, stopRes, proxyDown);
         if (marker) console.log("\n" + marker); // Node writes synchronously to the Windows dashboard's pipe.
         process.exit(1);
       }
@@ -1360,14 +1372,14 @@ function resolveBun({ allowInstall = true, launcherPath, allowMissing = false } 
 const updateHelpRequested = process.argv[2] === "update" && !isOrchestratedUpdateArgv(process.argv.slice(3)) &&
   process.argv.slice(3).some(a => a === "--help" || a === "-h" || a === "help");
 if (updateHelpRequested) {
-  console.log("Usage: ocx update [--tag latest|preview]\n       ocx update --plan --json [--tag latest|preview | --version <version> [--allow-downgrade]]\n       ocx update --yes --json [--tag latest|preview | --version <version> [--allow-downgrade]] [--expect-plan <token>] [--not-after <unix-ms>]\n       ocx update --desktop [--check] [--json]   (Windows OpenCodex Desktop installation only)\n\nPreview with --plan; apply with --yes. --expect-plan binds apply to the planToken; --not-after sets a Unix millisecond mutation deadline. --allow-downgrade permits an exact --version older than the installed one, down to 2.97.0.\nOrchestrated exit codes: 0 verified or up-to-date; 10 refused; 11 failed with previous version verified; 12 unverified or still running; 64 invalid usage.\nPreview installs stay on the preview tag unless overridden.");
+  console.log("Usage: ocx update [--tag latest|preview]\n       ocx update --plan --json [--tag latest|preview | --version <version> [--allow-downgrade]]\n       ocx update --yes --json [--tag latest|preview | --version <version> [--allow-downgrade]] [--expect-plan <token>] [--not-after <unix-ms>]\n       ocx update --desktop [--check] [--json] [--version <version>]   (use the CLI bundled with the Windows MSI, macOS app, or Linux Debian Desktop package)\n\nPreview with --plan; apply with --yes. --expect-plan binds apply to the planToken; --not-after sets a Unix millisecond mutation deadline. --allow-downgrade permits an exact --version older than the installed one, down to 2.97.0.\nOrchestrated exit codes: 0 verified or up-to-date; 10 refused; 11 failed with previous version verified; 12 unverified or still running; 64 invalid usage.\nUse --desktop --check without --version to look for updates. If --version is already installed, the check reports against that version even when a newer release exists.\nPreview installs stay on the preview tag unless overridden.");
   process.exit(0);
 }
 
-// `ocx update --desktop` updates a Windows Desktop installation through its bundled ocx.exe (#8246).
+// Desktop updates run through the supported installation's bundled CLI (#8246).
 // This launcher only ever runs a package installation, so it refuses before any package update.
 if (process.argv[2] === "update" && process.argv.slice(3).includes("--desktop")) {
-  console.error("opencodex: 'ocx update --desktop' updates a Windows OpenCodex Desktop installation and must be run with that installation's ocx.exe. This ocx is a package installation; update it with 'ocx update'.");
+  console.error("opencodex: 'ocx update --desktop' requires the CLI bundled with the Windows MSI, macOS app, or Linux Debian Desktop package. This ocx is a package installation; update it with 'ocx update'.");
   process.exit(64);
 }
 

@@ -15,6 +15,8 @@ export const RESPONSES_CORE_MODULES = [
   "native-response-control.ts",
   "native-continuation-refusal.ts",
   "native-continuation-send.ts",
+  // Reached from passthrough dispatch, request transport, and native continuations: configuration_update effort logging (#9578).
+  "configuration-update-effort.ts",
   "native-tool-results.ts",
   "native-response-output.ts",
   "native-response-json.ts",
@@ -24,6 +26,11 @@ export const RESPONSES_CORE_MODULES = [
   "native-replay-guard.ts",
   // Reached from passthrough delivery: opt-in estimated usage for providers that omit it (#7427).
   "estimated-usage.ts",
+  // Reached from request preparation and compact: hard-lock side-request reroute of routed sessions.
+  "hard-lock-session-provenance.ts",
+  "hard-lock-side-reroute.ts",
+  // Reached from request normalization: routed roster guidance while the hard lock blocks.
+  "hard-lock-roster-guidance.ts",
   "native-steering.ts",
   "native-steering-settings.ts",
   "native-steering-policy.ts",
@@ -57,6 +64,8 @@ export const RESPONSES_CORE_MODULES = [
   "jev-model-invoke.ts",
   // Reached from core-combo.ts: JEV effort choices and resolved native quota identity.
   "jev-combo-choice.ts",
+  // Reached from core-normalize.ts, request-prepare.ts and core-codex-account.ts: JEV subscription quota pacing.
+  "jev-quota-pacing-apply.ts",
   // Reached from core-combo.ts: the operator deniedModels policy inside a Combo ladder (#9218).
   "combo-model-denial.ts",
   // Reached from core-combo.ts: the fallback-policy guard on primary and JEV reselection hops (#9218).
@@ -79,6 +88,8 @@ export const RESPONSES_CORE_MODULES = [
   "compaction-routing.ts",
   "main-hard-lock-routing.ts",
   "compaction-recovery.ts",
+  // Reached from compaction-recovery.ts: pre-turn model-switch V2 compaction 429 Retry-After omission (#9543).
+  "compaction-preturn-fallback.ts",
   "compaction-recovery-policy.ts",
   "memory-models.ts",
   "request-transport.ts",
@@ -107,6 +118,8 @@ export const RESPONSES_CORE_MODULES = [
   "pacing-overload.ts",
   // Reached from core.ts, the Combo loop and the physical send: Combo admission checked again at the send.
   "send-admission.ts",
+  // Reached from fetch-helpers.ts and the Codex WebSocket exchange: each send's wire record (#9434).
+  "attempt-wire-marks.ts",
   "reset-replay.ts",
   "passthrough-delivery.ts",
   // Reached from passthrough-delivery.ts: buffered combo children must honor a required tool_choice (#7456).
@@ -140,6 +153,8 @@ export const RESPONSES_CORE_MODULES = [
   "policy-refusal.ts",
   // Reached from core-pipeline.ts: the Antigravity ACP use-policy preflight (plan 080, #8480).
   "agy-acp-preflight.ts",
+  // Reached from core-pipeline.ts: the Mistral Vibe ACP use-policy preflight, which wraps the Antigravity one (#9569).
+  "vibe-acp-preflight.ts",
 ] as const;
 
 export type ResponsesCoreModule = typeof RESPONSES_CORE_MODULES[number];

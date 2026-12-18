@@ -1,13 +1,13 @@
 /** Pure ACP framing, option matching, the Gemini proof and process/workspace lifetime (plan 080). */
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, mkdirSync, realpathSync, statSync, writeFileSync, chmodSync, renameSync, utimesSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { acpPromptBlocks, acpTerminal, buildAcpPrompt, classifyFrame, MAX_ACP_PROMPT_BYTES, permissionCancelledFrame } from "../../src/adapters/agy-acp/acp";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync, chmodSync, renameSync, symlinkSync, utimesSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { ACP_TRUNCATION_NOTICE, acpPromptBlocks, acpTerminal, buildAcpPrompt, classifyFrame, MAX_ACP_PROMPT_BYTES, permissionCancelledFrame } from "../../src/adapters/agy-acp/acp";
 import { matchValue, parseConfigOptions, proveModel } from "../../src/adapters/agy-acp/options";
 import { AcpTurnOutput } from "../../src/adapters/agy-acp/output-redaction";
-import { clearAgyVersionCacheForTests, parseAgyVersion, probeAgyVersion, resolveAgyBinary, versionAtLeast } from "../../src/adapters/agy-acp/binary";
+import { agyInstallCandidates, clearAgyVersionCacheForTests, parseAgyVersion, probeAgyVersion, readAgyExecutable, resolveAgyBinary, versionAtLeast } from "../../src/adapters/agy-acp/binary";
 import { createTurnWorkspace, reapProcessTree, type AgyAcpChild } from "../../src/adapters/agy-acp/process";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import type { OcxParsedRequest } from "../../src/types";
@@ -99,7 +99,7 @@ describe("frames", () => {
     } as unknown as OcxParsedRequest;
     const output = buildAcpPrompt(parsed, false);
     expect(Buffer.byteLength(output, "utf8")).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
-    expect(output.startsWith("[truncated]\n")).toBe(true);
+    expect(output.startsWith(ACP_TRUNCATION_NOTICE)).toBe(true);
     // Boundary call-mid + clipped result stays paired, while unkept call-old and ancient chitchat are omitted.
     expect(output).toContain("[call exec id=call-mid]");
     expect(output).toContain("[result id=call-mid]\nHEAD_MID");
@@ -283,15 +283,20 @@ describe("config options and the Gemini/Claude proof", () => {
 });
 
 describe("ACP usage mapping", () => {
-  test("maps input, output, cached read/write, and thought tokens while rejecting non-integer or negative values", async () => {
+  test("normalizes exclusive ACP inputTokens plus cache read/write into inclusive OcxUsage and rejects invalid or overflowing counts", async () => {
     const { mapAcpUsage, mapAcpUsageUpdate } = await import("../../src/adapters/agy-acp/acp");
-    expect(mapAcpUsage({
-      inputTokens: 12_000,
+    const { normalizeCostTokens } = await import("../../src/usage/cost");
+    const { calculateCacheHitRate } = await import("../../src/usage/summary");
+    const { responsesUsage } = await import("../../src/bridge/internal");
+
+    const mapped = mapAcpUsage({
+      inputTokens: 3_500,
       outputTokens: 450,
       cachedReadTokens: 8_000,
       cachedWriteTokens: 500,
       thoughtTokens: 180,
-    })).toEqual({
+    });
+    expect(mapped).toEqual({
       inputTokens: 12_000,
       outputTokens: 450,
       cachedInputTokens: 8_000,
@@ -299,9 +304,49 @@ describe("ACP usage mapping", () => {
       cacheCreationInputTokens: 500,
       reasoningOutputTokens: 180,
     });
+    expect(normalizeCostTokens(mapped!)).toEqual({
+      input: 3_500,
+      output: 450,
+      cacheRead: 8_000,
+      cacheWrite: 500,
+    });
+    expect(calculateCacheHitRate(true, mapped!.inputTokens, mapped!.cacheReadInputTokens!)).toBeCloseTo(8_000 / 12_000, 6);
+    expect(responsesUsage(mapped)).toEqual({
+      input_tokens: 12_000,
+      output_tokens: 450,
+      total_tokens: 12_450,
+      input_tokens_details: { cached_tokens: 8_000, cache_write_tokens: 500 },
+      output_tokens_details: { reasoning_tokens: 180 },
+    });
+
+    // Warm-session turn where cachedReadTokens greatly exceeds fresh inputTokens.
+    const warm = mapAcpUsage({
+      inputTokens: 14_349,
+      outputTokens: 777,
+      cachedReadTokens: 40_436,
+      cachedWriteTokens: 0,
+      thoughtTokens: 144,
+    });
+    expect(warm).toEqual({
+      inputTokens: 54_785,
+      outputTokens: 777,
+      cachedInputTokens: 40_436,
+      cacheReadInputTokens: 40_436,
+      cacheCreationInputTokens: 0,
+      reasoningOutputTokens: 144,
+    });
+    expect(normalizeCostTokens(warm!)).toEqual({
+      input: 14_349,
+      output: 777,
+      cacheRead: 40_436,
+      cacheWrite: 0,
+    });
+    expect(calculateCacheHitRate(true, warm!.inputTokens, warm!.cacheReadInputTokens!)).toBeCloseTo(40_436 / 54_785, 6);
+
     expect(mapAcpUsage({ inputTokens: -1, outputTokens: 0 })).toBeUndefined();
     expect(mapAcpUsage({ inputTokens: 1.5, outputTokens: 0 })).toBeUndefined();
     expect(mapAcpUsage({ inputTokens: 0, outputTokens: 0 })).toBeUndefined();
+    expect(mapAcpUsage({ inputTokens: Number.MAX_SAFE_INTEGER, cachedReadTokens: 1, outputTokens: 0 })).toBeUndefined();
 
     expect(mapAcpUsageUpdate({ sessionUpdate: "usage_update", used: 9_600, size: 1_000_000 })).toEqual({
       inputTokens: 9_600,
@@ -311,7 +356,7 @@ describe("ACP usage mapping", () => {
     expect(mapAcpUsageUpdate({
       sessionUpdate: "usage_update",
       used: 9_600,
-      usage: { inputTokens: 9_500, outputTokens: 100, cachedReadTokens: 4_000 },
+      usage: { inputTokens: 5_500, outputTokens: 100, cachedReadTokens: 4_000 },
     })).toEqual({
       inputTokens: 9_500,
       outputTokens: 100,
@@ -335,6 +380,89 @@ describe("binary and version", () => {
     expect(versionAtLeast([1, 4, 9], [1, 5, 0])).toBe(false);
     expect(resolveAgyBinary({ OPENCODEX_AGY_BIN: "relative/agy" }, () => "/usr/bin/agy")).toBeUndefined();
     expect(resolveAgyBinary({}, () => "/opt/agy")).toBe("/opt/agy");
+  });
+
+  describe("discovery under a minimal Desktop PATH (issue 9731)", () => {
+    const GUI_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+    const guiWhich = (name: string) => Bun.which(name, { PATH: GUI_PATH });
+    function userLocalAgy(version = "1.5.32", mode = 0o755) {
+      const home = mkdtempSync(join(tmpdir(), "ocx-agy-home-"));
+      roots.push(home);
+      const dir = join(home, ".local", "bin");
+      mkdirSync(dir, { recursive: true });
+      const bin = join(dir, "agy");
+      writeFileSync(bin, `#!/bin/sh\necho ${version}\n`);
+      chmodSync(bin, mode);
+      return { home, dir, bin };
+    }
+    const runVersion = async (binary: string) => {
+      if (process.platform === "win32") return readFileSync(binary, "utf8").match(/echo\s+(\S+)/)?.[1];
+      const child = Bun.spawn([binary, "--version"], { stdout: "pipe", stderr: "ignore", env: { PATH: GUI_PATH } });
+      const output = await new Response(child.stdout).text();
+      return (await child.exited) === 0 ? output : undefined;
+    };
+
+    test("an executable ~/.local/bin/agy is found when PATH has no agy", () => {
+      const { home, bin } = userLocalAgy();
+      expect(guiWhich("agy")).toBeNull();
+      for (const platform of ["darwin", "linux"] as const) {
+        expect(resolveAgyBinary({ PATH: GUI_PATH, HOME: home }, guiWhich, platform)).toBe(bin);
+      }
+    });
+
+    test("a Homebrew-style symlink qualifies and resolves to its real executable", () => {
+      const { home, dir } = userLocalAgy();
+      const cellar = join(home, "Cellar", "agy");
+      mkdirSync(join(home, "Cellar"));
+      renameSync(join(dir, "agy"), cellar);
+      symlinkSync(cellar, join(dir, "agy"));
+      const found = resolveAgyBinary({ PATH: GUI_PATH, HOME: home }, guiWhich, "darwin");
+      expect(found).toBe(join(dir, "agy"));
+      expect(readAgyExecutable(found!)?.path).toBe(realpathSync(cellar));
+    });
+
+    test("PATH and the explicit override keep precedence over discovery", () => {
+      const { home } = userLocalAgy();
+      expect(resolveAgyBinary({ HOME: home }, () => "/opt/path/agy", "darwin")).toBe("/opt/path/agy");
+      const missing = join(home, "configured", "agy");
+      expect(resolveAgyBinary({ HOME: home, OPENCODEX_AGY_BIN: ` ${missing} ` }, guiWhich, "darwin")).toBe(missing);
+      expect(resolveAgyBinary({ HOME: home, OPENCODEX_AGY_BIN: "relative/agy" }, guiWhich, "darwin")).toBeUndefined();
+    });
+
+    test("a non-executable file, a directory or a dangling link at the install path is never chosen", () => {
+      if (process.platform !== "win32") {
+        const plain = userLocalAgy("1.5.32", 0o644);
+        expect(resolveAgyBinary({ HOME: plain.home }, guiWhich, "darwin")).not.toBe(plain.bin);
+      }
+      const folder = userLocalAgy();
+      renameSync(folder.bin, join(folder.dir, "agy-file"));
+      mkdirSync(folder.bin);
+      expect(resolveAgyBinary({ HOME: folder.home }, guiWhich, "darwin")).not.toBe(folder.bin);
+      const dangling = userLocalAgy();
+      renameSync(dangling.bin, join(dangling.dir, "agy-file"));
+      symlinkSync(join(dangling.dir, "gone"), dangling.bin);
+      expect(resolveAgyBinary({ HOME: dangling.home }, guiWhich, "darwin")).not.toBe(dangling.bin);
+    });
+
+    test("Windows keeps PATH-only lookup and a relative HOME is never searched", () => {
+      const { home } = userLocalAgy();
+      expect(agyInstallCandidates({ HOME: home }, "win32")).toEqual([]);
+      expect(resolveAgyBinary({ HOME: home }, () => null, "win32")).toBeUndefined();
+      const candidates = agyInstallCandidates({ HOME: "relative/home" }, "darwin");
+      expect(candidates.every(path => isAbsolute(path))).toBe(true);
+      expect(candidates).toEqual([join(homedir(), ".local", "bin", "agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy"]);
+    });
+
+    test("a discovered binary still has to pass the version gate", async () => {
+      const current = userLocalAgy("1.5.32");
+      const found = resolveAgyBinary({ HOME: current.home }, guiWhich, "darwin");
+      expect(found).toBe(current.bin);
+      expect(await probeAgyVersion(found!, runVersion)).toEqual({ ok: true, version: "1.5.32" });
+      const old = userLocalAgy("1.5.2");
+      const stale = resolveAgyBinary({ HOME: old.home }, guiWhich, "darwin");
+      expect(stale).toBe(old.bin);
+      expect(await probeAgyVersion(stale!, runVersion)).toEqual({ ok: false, reason: "too_old", version: "1.5.2" });
+    });
   });
 
   test("the probe is cached per executable identity and an unreadable probe is retried", async () => {

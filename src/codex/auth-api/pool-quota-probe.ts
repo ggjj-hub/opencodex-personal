@@ -4,7 +4,7 @@ import { fetchCodexUsage } from "../quota-query-backoff";
 import type { CodexUsageOwner } from "../quota-query-backoff";
 import { capturePoolQuotaWriter, getValidCodexToken, isCodexAccountGenerationLive, forceRefreshCodexPoolToken, markCodexAccountValidated, markCodexAccountValidationFailed, readCodexAccountRecord, isTerminalCodexPoolRefreshFailure, CodexCredentialGenerationConflictError, CodexCredentialRefreshLockTimeoutError, CodexCredentialRefreshBusyError, CodexCredentialRefreshStaleError, TokenRefreshError } from "../account-store";
 import type { PoolQuotaWriter } from "../quota-types";
-import { isValidWhamHistoryObservation, getAccountQuota, isCompleteCodexQuotaRecoverySnapshot, parseUsageQuota, parseWhamCredits, poolWhamPolicyObservation, setAccountQuotaFromParsed } from "../quota";
+import { isValidWhamHistoryObservation, getAccountQuota, isCompleteCodexQuotaRecoverySnapshot, parseObservedUsageQuota, parseWhamCredits, poolWhamPolicyObservation, setAccountQuotaFromParsed } from "../quota";
 import type { StoredAccountQuota, WhamUsageResponse } from "../quota";
 import type { ManualResetRefreshLineage } from "../routing";
 import { clearAccountNeedsReauth, markAccountNeedsReauth } from "../account-runtime-state";
@@ -85,7 +85,7 @@ export function isQuotaDispatchCurrent(sequence: number): boolean {
 }
 
 export function publishQuotaDispatch(sequence: number): void {
-  mainQuotaPublishedSequence = sequence;
+  if (sequence > mainQuotaPublishedSequence) mainQuotaPublishedSequence = sequence;
 }
 
 export interface PoolQuotaProbeEvidence {
@@ -377,7 +377,7 @@ export async function commitPoolQuotaResponse(
   if (ctx.poolWriter && isCodexAccountGenerationLive(accountId, generation)) {
     rememberCodexCredits(accountId, ctx.poolWriter.historyIdentity, parseWhamCredits(usage));
   }
-  const quota = parseUsageQuota(usage);
+  const quota = parseObservedUsageQuota(usage, observedAt);
   const freshResetCredits = quota?.resetCredits;
   if (!quota) {
     return {

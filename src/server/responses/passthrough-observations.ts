@@ -1,4 +1,5 @@
 import { readCodexWsStage } from "./codex-ws-wire";
+import { adoptAttemptWire } from "./attempt-wire-marks";
 import type { RequestLogContext } from "../request-log";
 
 /**
@@ -11,6 +12,7 @@ import type { RequestLogContext } from "../request-log";
 export function adoptCodexWsStage(response: Response, logCtx: RequestLogContext): void {
   const stage = readCodexWsStage(response);
   if (stage && logCtx.activeAttempt) logCtx.activeAttempt.codexWsStage = stage;
+  adoptAttemptWire(response, logCtx);
 }
 
 import type { CodexAuthContext } from "../../codex/auth-context";
@@ -21,6 +23,7 @@ import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import { clearCodexModelDenialEvidence, recordCodexModelDenialEvidence } from "../../codex/model-entitlements";
 import { observeCodexPoolAccountModel400Denial } from "./core-codex-account";
 import { isFixedCodexAccount } from "./core-codex-account";
+import { isMainQuotaDispatchLive } from "../../codex/main-account-cache";
 
 export function capturePassthroughAffinity(response: Response, inboundHeaders: Headers, outboundHeaders: Record<string, string>,
   captureAuthCtx: CodexAuthContext, route: Pick<RouteResult, "provider" | "modelId" | "codexAccountMode">,
@@ -44,12 +47,14 @@ export async function observePassthroughCodexModelDenial(response: Response,
   authCtx: Extract<CodexAuthContext, { kind: "pool" | "main-pool" }>,
   routeModelId: string, wireModelId: string, signal?: AbortSignal): Promise<string | undefined> {
   const generation = authCtx.kind === "pool" ? authCtx.generation : undefined;
-  if (response.ok) {
+  const live = () => authCtx.kind !== "main-pool"
+    || (!!authCtx.mainQuotaDispatch && isMainQuotaDispatchLive(authCtx.mainQuotaDispatch));
+  if (response.ok && live()) {
     // Success clears both identities because the wire model can differ from the routed one.
     clearCodexModelDenialEvidence(authCtx.accountId, routeModelId, generation);
     clearCodexModelDenialEvidence(authCtx.accountId, wireModelId, generation);
   }
   const denied = await observeCodexPoolAccountModel400Denial(response, routeModelId, signal, wireModelId);
-  if (denied !== undefined) recordCodexModelDenialEvidence(authCtx.accountId, denied, generation);
+  if (denied !== undefined && live()) recordCodexModelDenialEvidence(authCtx.accountId, denied, generation);
   return denied;
 }

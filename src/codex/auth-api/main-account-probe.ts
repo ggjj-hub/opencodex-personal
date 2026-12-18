@@ -3,17 +3,20 @@ import { join } from "node:path";
 import { rememberCodexCredits } from "../credits";
 import { fetchCodexUsage } from "../quota-query-backoff";
 import type { CodexUsageOwner } from "../quota-query-backoff";
+import { codexAccountFetch } from "../account-egress-runtime";
+import { withWorkspaceCreditBalance } from "../workspace-credit-balance";
 import { loadConfig } from "../../config";
 import { isCanonicalOpenAiForwardProvider, OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers";
 import { providerCodexAccountMode } from "../../providers/registry";
 import { isSelectableCodexPoolAccount } from "../account-id";
 import type { OcxConfig } from "../../types";
-import { isValidWhamHistoryObservation, parseMainPolicyUsageQuota, parseUsageQuota, parseWhamCredits, setAccountQuotaFromParsed } from "../quota";
+import { isValidWhamHistoryObservation, mainPolicyResetEvidenceFromWham, observeMainPolicyResetEvidence, parseMainPolicyUsageQuota, parseObservedUsageQuota, parseWhamCredits, setAccountQuotaFromParsed } from "../quota";
 import type { StoredAccountQuota, WhamUsageResponse } from "../quota";
 import { reconcileMainCodexAccountRuntimeState } from "../account-lifecycle";
 import { getMainChatgptAccountId, readCodexTokensResult } from "../auth-collision";
 import { clearAccountNeedsReauth, markAccountNeedsReauth } from "../account-runtime-state";
-import { decodeJwtPayload, extractAccountId } from "../../oauth/chatgpt";
+import { resolveNativeWorkspace } from "../native-workspace";
+import { decodeJwtPayload } from "../../oauth/chatgpt";
 import { getMainAccountPlan, getValidMainAccountToken, isMainAccountTokenVerifiablyLive, mainAccountTokenIsCurrent, mainAccountTokenQuotaWriter, MainAccountTokenRefreshError, MAIN_CODEX_ACCOUNT_ID, setMainAccountPlan, type MainAccountToken } from "../main-account";
 import { resolveCodexHomeDir } from "../home";
 import { captureConfigGeneration } from "../../lib/state-store-sweeper";
@@ -28,6 +31,7 @@ import { tryAcquireNativeMainProfileClaim } from "../native-main-admission";
 import { WHAM_REQUEST_TIMEOUT_MS } from "../quota-recovery-timing";
 import { withNativeMainCredentialClaim, isNativeMainObservationUnavailable } from "./http";
 import { readMainAuthErrorCode, currentQuotaDispatchSequence, nextQuotaDispatchSequence, isQuotaDispatchCurrent, publishQuotaDispatch } from "./pool-quota-probe";
+import { hasMainUsageObservation } from "./main-usage-read-flight";
 
 /**
  * Last reset-credit count this process parsed for the main account, tagged with the
@@ -121,6 +125,8 @@ export interface MainAccountInfoFetchResult {
   identityGeneration?: number;
   /** Freshly parsed usage from the current credential; stale ordinary return values are excluded. */
   freshQuota?: Omit<StoredAccountQuota, "updatedAt">;
+  /** A measured main policy window was published under the current writer fence. */
+  mainUsagePublished?: true;
   /** Current-credential response's `rate_limit_reset_credits.available_count`, when present. */
   freshResetCredits?: number;
 }
@@ -285,14 +291,15 @@ export async function fetchMainAccountInfoWhileOwned(
     const preserved = getMainAccountInfoCache();
     return { info: preserved ?? EMPTY_MAIN_ACCOUNT_INFO, credentialChecked: true, hasCredential: false };
   }
-  const requestAccountId = extractAccountId(tokens.id_token, tokens.access_token) ?? (tokens.account_id || null);
+  const workspace = resolveNativeWorkspace(tokens);
+  const requestAccountId = workspace.accountId ?? null;
   const cached = getMainAccountInfoCache();
   if (!forceRefresh && cached && Date.now() - cached.ts < MAIN_CACHE_TTL) {
     return { info: cached, credentialChecked: true, hasCredential: true };
   }
   // Bind quota to the owned credential and the account actually selected by WHAM's header.
   // A conflicting legacy token/account tuple is not evidence for the new policy.
-  const mainQuotaWriter = owned ? mainAccountTokenQuotaWriter(owned) : requestAccountId === tokens.account_id
+  const mainQuotaWriter = owned ? mainAccountTokenQuotaWriter(owned) : workspace.consistent && requestAccountId === tokens.account_id
     ? observeMainQuotaCredential(tokens.access_token, tokens.account_id)
     : undefined;
   const mainQuotaCredentialGeneration = getMainQuotaCredentialGeneration();
@@ -302,9 +309,8 @@ export async function fetchMainAccountInfoWhileOwned(
     if (owned) return current.status === "missing" && mainAccountTokenIsCurrent(owned)
       && mainQuotaCredentialGeneration === getMainQuotaCredentialGeneration();
     if (current.status !== "ok") return false;
-    const effectiveAccountId = extractAccountId(current.tokens.id_token, current.tokens.access_token)
-      ?? (current.tokens.account_id || null);
-    if (effectiveAccountId !== current.tokens.account_id || effectiveAccountId !== requestAccountId) return false;
+    const effective = resolveNativeWorkspace(current.tokens);
+    if (!effective.consistent || effective.accountId !== current.tokens.account_id || effective.accountId !== requestAccountId) return false;
     observeMainQuotaCredential(current.tokens.access_token, current.tokens.account_id);
     return mainQuotaWriter !== undefined
       && isMainQuotaWriterLive(mainQuotaWriter)
@@ -382,6 +388,7 @@ export async function fetchMainAccountInfoWhileOwned(
       }
       quotaPhase = "body";
       const data = (await resp.json()) as WhamUsageResponse;
+      const observedAt = Date.now();
       quotaPhase = "publish";
       const retried = await retryMainAccountInfoIfIdentityChanged(requestAccountId, retriesRemaining, nativeMainLease, explicitRefresh, paced, options);
       if (retried) return retried;
@@ -402,8 +409,36 @@ export async function fetchMainAccountInfoWhileOwned(
       }
       quotaPhase = "decode";
       const plan = nonEmptyPlan(data.plan_type) ?? nonEmptyPlan(cached?.plan) ?? nonEmptyPlan(getMainAccountPlan());
-      const usage = { ...data, ...(plan ? { plan_type: plan } : {}) };
-      const quota = parseUsageQuota(usage);
+      // Keep the JWT fallback strictly for Team workspace balance lookup: copying a stale
+      // free/go bearer claim into parsed usage would suppress a reported weekly window.
+      // The resolver's plan follows the workspace the request was sent to, including a verified rollover.
+      const lookupPlan = plan ?? nonEmptyPlan(workspace.plan);
+      const whamUsage: WhamUsageResponse = { ...data, ...(plan ? { plan_type: plan } : {}) };
+      const lookupUsage: WhamUsageResponse = lookupPlan && lookupPlan !== whamUsage.plan_type
+        ? { ...whamUsage, plan_type: lookupPlan }
+        : whamUsage;
+      let usage = whamUsage;
+      // Team WHAM can report credits without an amount. The pool probe already fills that
+      // amount from the workspace; the main login has to use the same read before it parses.
+      // The lookup awaits, so a newer main read, config generation, or replacement login can
+      // land while it is in flight. Never publish a stripped or stale observation.
+      if (writerGeneration !== captureConfigGeneration()) {
+        return { info: getMainAccountInfoCache() ?? EMPTY_MAIN_ACCOUNT_INFO,
+          credentialChecked: true, hasCredential: true };
+      }
+      if (credentialIsCurrent() && isQuotaDispatchCurrent(dispatchSequence)) {
+        const resolved = await withWorkspaceCreditBalance(lookupUsage, {
+          accessToken: tokens.access_token, chatgptAccountId: tokens.account_id,
+        }, codexAccountFetch(null), quotaSignal);
+        if (!isQuotaDispatchCurrent(dispatchSequence) || writerGeneration !== captureConfigGeneration()) {
+          return { info: getMainAccountInfoCache() ?? EMPTY_MAIN_ACCOUNT_INFO,
+            credentialChecked: true, hasCredential: true };
+        }
+        usage = credentialIsCurrent() && resolved.credits !== whamUsage.credits
+          ? { ...whamUsage, credits: resolved.credits }
+          : whamUsage;
+      }
+      const quota = parseObservedUsageQuota(usage, observedAt);
       const policyQuota = parseMainPolicyUsageQuota(usage);
       quotaPhase = "publish";
       const result = {
@@ -412,9 +447,13 @@ export async function fetchMainAccountInfoWhileOwned(
         quota,
         ts: Date.now(),
       };
-      if (!credentialIsCurrent()) {
-        // Preserve same-identity ordinary info, but never publish stale evidence or state.
-        if (mainQuotaWriter && isMainQuotaWriterLive(mainQuotaWriter)) {
+      if (!credentialIsCurrent() || writerGeneration !== captureConfigGeneration()) {
+        // Preserve same-identity ordinary info, but never publish stale evidence or state,
+        // and never return an earlier account's info after a cross-account disk swap.
+        const currentDiskAccountId = owned ? null : getMainChatgptAccountId();
+        const crossAccountSwap = currentDiskAccountId !== null && currentDiskAccountId !== requestAccountId;
+        if (!crossAccountSwap && writerGeneration === captureConfigGeneration()
+          && mainQuotaWriter && isMainQuotaWriterLive(mainQuotaWriter)) {
           return { info: result, infoUnpublished: true, credentialChecked: true, hasCredential: true };
         }
         return { info: getMainAccountInfoCache() ?? EMPTY_MAIN_ACCOUNT_INFO,
@@ -439,6 +478,7 @@ export async function fetchMainAccountInfoWhileOwned(
       // Mirror main quota + plan into the shared stores so the rotation engine can
       // score and auto-switch the main account exactly like a pool account (Option A).
       setMainAccountPlan(result.plan);
+        observeMainPolicyResetEvidence(mainPolicyResetEvidenceFromWham(usage), mainQuotaWriter, writerGeneration);
       if (result.quota) {
         setAccountQuotaFromParsed(MAIN_CODEX_ACCOUNT_ID, result.quota, writerGeneration, mainQuotaWriter, policyQuota, undefined, false, false, isValidWhamHistoryObservation(usage) ? quota : null);
       }
@@ -451,6 +491,7 @@ export async function fetchMainAccountInfoWhileOwned(
         credentialChecked: true,
         hasCredential: true,
         ...(quota ? { freshQuota: quota } : {}),
+        ...(quota && mainQuotaWriter && hasMainUsageObservation(policyQuota) ? { mainUsagePublished: true as const } : {}),
         ...(quota && mainQuotaWriter && credentialIsCurrent()
           ? { resetRecoveryProof: { writer: mainQuotaWriter, credentialGeneration: mainQuotaCredentialGeneration, dispatchSequence } }
           : {}),

@@ -1,4 +1,6 @@
 import { applyChatDestinationPolicy } from "./openai-chat/destination-policy";
+import { stripOpenAIReasoningSampling } from "./openai-chat/reasoning-sampling";
+import { chatToolCallGoogleMetadata } from "./openai-chat/google-thought-signature";
 import { withRequiredChatToolResult } from "./openai-chat/required-tool-result";
 import { prepareOpenAIChatImages } from "./openai-chat-images";
 import { registryEntryForProviderDestination } from "../providers/registry";
@@ -15,7 +17,7 @@ import { openRouterProviderPayload, resolveOpenRouterRouting } from "../provider
 import { resolveVercelGatewayRouting, vercelGatewayProviderPayload } from "../providers/vercel-gateway-routing";
 import { fastPolicyForModel } from "../providers/service-tier";
 import { applyGithubCopilotContextTier } from "../providers/github-copilot-context";
-import { createAdapterTierMetadata, decideTier, emittedFastWire, type AdapterTierMetadata } from "../providers/fastwire";
+import { captureServiceTier, createAdapterTierMetadata, decideTier, emittedFastWire, type AdapterTierMetadata } from "../providers/fastwire";
 import {
   isTranslatorBudgetExceededError,
   retainTranslatedEventBatch,
@@ -52,6 +54,7 @@ import { toolChoiceToChatFormat, toolsToChatFormatForProvider } from "./openai-c
 import { freeformToolsByWireName, type FreeformToolIdentity, reconcileStructuredToolCall, reconcileStructuredToolCalls } from "./openai-chat/serialized-tool-call-content";
 import { StandaloneBareToolCallBuffer, reconcileStandaloneBareToolCallEvents } from "./openai-chat/standalone-bare-tool-calls";
 import { COMPLETED_TOOL_BLOCKS_PROTOCOL, completedToolBlocksEnabled, completedToolPrefix, observeCompletedToolBlock, type PendingChatToolCall } from "./openai-chat/completed-tool-blocks";
+import { observeChatResponseFacts, observeChatResponseProvider } from "./openai-chat/response-facts";
 
 export { stripBracketedModelSuffix } from "./openai-chat/wire";
 export { buildOpenAIChatPassthroughRequest } from "./openai-chat/passthrough";
@@ -145,15 +148,9 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
             : toolChoice;
         }
         if (maxTokens !== undefined) body.max_tokens = maxTokens;
-        if (parsed.options.temperature !== undefined && !modelInList(provider.noTemperatureModels, parsed.modelId)) {
-          body.temperature = parsed.options.temperature;
-        }
-        if (parsed.options.topP !== undefined && !modelInList(provider.noTopPModels, parsed.modelId)) {
-          body.top_p = parsed.options.topP;
-        }
-        if (parsed.options.stopSequences !== undefined && !modelInList(provider.noStopModels, parsed.modelId)) {
-          body.stop = parsed.options.stopSequences;
-        }
+        if (parsed.options.temperature !== undefined && !modelInList(provider.noTemperatureModels, parsed.modelId)) body.temperature = parsed.options.temperature;
+        if (parsed.options.topP !== undefined && !modelInList(provider.noTopPModels, parsed.modelId)) body.top_p = parsed.options.topP;
+        if (parsed.options.stopSequences !== undefined && !modelInList(provider.noStopModels, parsed.modelId)) body.stop = parsed.options.stopSequences;
         const reasoningDisabled = modelInList(provider.noReasoningModels, parsed.modelId);
         const requestedEffort = protectGlmSummaryBudget(body, provider.baseUrl, parsed.options.reasoning)
           ? "low" : parsed.options.reasoning;
@@ -199,6 +196,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
             };
           }
         }
+        stripOpenAIReasoningSampling(body, provider, parsed.modelId, body.reasoning_effort);
         if (parsed.options.presencePenalty !== undefined && !modelInList(provider.noPenaltyModels, parsed.modelId)) {
           body.presence_penalty = parsed.options.presencePenalty;
         }
@@ -239,11 +237,12 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         }
         if (parsed.stream) body.stream_options = { include_usage: true };
         applyChatDestinationPolicy(body, provider);
-        const bodyJson = JSON.stringify(applyGithubCopilotContextTier(body, provider, parsed.modelId, incoming?.providerName));
+        const wireBody = applyGithubCopilotContextTier(body, provider, parsed.modelId, incoming?.providerName);
+        const bodyJson = JSON.stringify(wireBody);
         const tierLog = createAdapterTierMetadata(
           parsed.options.tierObservation,
           parsed.options.tierDecision,
-          ...emittedFastWire(parsed, body),
+          ...emittedFastWire(parsed, wireBody),
         );
         if (isDebugEnabled()) {
           let host = "upstream";
@@ -264,6 +263,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           method: "POST",
           headers,
           body: bodyJson,
+          outboundServiceTier: captureServiceTier(bodyJson, wireBody),
           ...(reasoningLog ? { reasoningLog } : {}),
           ...(tierLog ? { tierLog } : {}),
         };
@@ -333,7 +333,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         for (const call of calls) {
           if (call.emittedEarly) continue;
           if (!call.id) call.id = `call_${++toolCallSeq}`;
-          yield { type: "tool_call_start", id: call.id, name: toolNames.restore(call.name) };
+          yield { type: "tool_call_start", id: call.id, name: toolNames.restore(call.name), ...(call.providerMetadata ? { providerMetadata: call.providerMetadata } : {}) };
           if (call.args.length > 0) yield { type: "tool_call_delta", arguments: call.args };
           yield { type: "tool_call_end" };
         }
@@ -393,9 +393,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         }
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return "continue";
         const chunk = parsed as Record<string, unknown>;
-        if (Object.hasOwn(chunk, "service_tier")) {
-          tierMetadata?.observeResponseServiceTier(chunk.service_tier);
-        }
+        observeChatResponseFacts(tierMetadata, chunk);
 
         if (chunk.usage) pendingUsage = usageFromOpenAIChat(chunk.usage as Record<string, unknown>);
 
@@ -548,6 +546,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
               if (idDelta && !call.id) call.id = idDelta;
               if (typeof rawName === "string" && rawName && !call.name) call.name = rawName;
               if (typeof rawArguments === "string") call.sawArgumentsString = true;
+              if (!call.providerMetadata) { const meta = chatToolCallGoogleMetadata(rawToolCall, provider.baseUrl); if (meta) { budget.chargeRetained(budgetEncoder.encode(meta.google.thoughtSignature).byteLength, { kind: "tool_args", callId: call.key }); call.providerMetadata = meta; } }
               // Tool-call deltas are BUFFERED until a terminal signal, so this adapter can
               // consume upstream frames for a long time while yielding nothing. The Responses
               // bridge reads adapter activity, not socket activity, so a model that streams a
@@ -702,13 +701,12 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         throw new Error("upstream response was not a JSON object");
       }
       const json = parsed as Record<string, unknown>;
-      if (Object.hasOwn(json, "service_tier")) {
-        tierMetadata?.observeResponseServiceTier(json.service_tier);
-      }
+      observeChatResponseFacts(tierMetadata, json);
       const responseBytes = Buffer.byteLength(JSON.stringify(json), "utf8");
       budget.chargeRetained(responseBytes, { kind: "retained_collectors" });
       try {
         const payload = unwrapChatCompletionPayload(json);
+        if (payload !== json) observeChatResponseProvider(tierMetadata, payload);
         const usage = usageFromOpenAIChat(payload.usage as Record<string, unknown> | undefined);
         const error = payload.error ?? payload.last_error;
         if (json.success === false && error === undefined) {
@@ -799,7 +797,8 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
             }
             const delta: Extract<AdapterEvent, { type: "tool_call_delta" }> = { type: "tool_call_delta", arguments: args };
             structuredCalls.push({ wireName: name, restoredName: toolNames.restore(name), argumentsText: args, freeformTool: freeformTools.get(name), delta });
-            events.push({ type: "tool_call_start", id, name: toolNames.restore(name) }, delta, { type: "tool_call_end" });
+            const meta = chatToolCallGoogleMetadata(rawToolCall, provider.baseUrl);
+            events.push({ type: "tool_call_start", id, name: toolNames.restore(name), ...(meta ? { providerMetadata: meta } : {}) }, delta, { type: "tool_call_end" });
           }
         }
         const references = reconcileStructuredToolCalls(structuredCalls, answerText, /(?:^|[/-])mimo-v2(?:\.|$)/i.test(lastRequestedModelId ?? ""));

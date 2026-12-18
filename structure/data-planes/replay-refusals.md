@@ -20,7 +20,9 @@ class but auxiliary and prewarm), the ambiguous-resend grant, key rotation, the 
 rewrite and both loops. The physical send boundary (`sendWithConnectionPolicy`, the WebSocket
 send and captured WebSocket admission) asks again and refuses with the fixed no-retry refusal.
 Local refusals answered before any dispatch, and helper requests that are not the turn (search,
-image and vision sidecars, the advisor, JEV decision calls), never seal it. The managed native
+image and vision sidecars, the advisor, JEV decision calls), never seal it. The image loop also
+checks the seal after it reads each iteration and before it fulfills an image or video call: a sealed
+turn cannot carry the result back to the model, so it ends there without paying for generation. The managed native
 Messages relay keeps its exact upstream read pacing and records only the header verdict at receipt.
 `tests/routing/combo-turn-replay-gate.test.ts` drives vetoed and allowed failovers through
 `handleResponses`; `tests/lib/turn-replay-gate.test.ts` covers the state, tap and send boundary.
@@ -29,9 +31,13 @@ Messages relay keeps its exact upstream read pacing and records only the header 
 
 `src/lib/upstream-retry.ts` defines two codes that stop automatic resends by the proxy. The historical
 `upstream_reset_replay_refused` also covers a dispatched POST whose response-header deadline
-caused fetch to fail. `src/client/link-relay.ts` uses `upstream_response_refused` when a limit
-or caller abort rejects a resolved Home response. Both describe an exchange the upstream
-may already have processed. The [error-detail contract](error-detail.md#client-error-bodies-chat)
+caused fetch to fail. When `fetchWithHeaderTimeout` sends through a physical-send receipt executor,
+a deadline that fires before the receipt (a Codex WebSocket upgrade still pending, a dispatch
+override still preparing) is an ordinary timeout and does not seal the turn, since nothing left.
+For a WebSocket-eligible dispatch that reselects a provider, the direct HTTP send reports the same
+one-shot physical receipt as the WebSocket frame and its fallback before the deadline is classified.
+`src/client/link-relay.ts` uses `upstream_response_refused` when a limit or caller abort rejects
+a resolved Home response. Both describe an exchange the upstream may already have processed. The [error-detail contract](error-detail.md#client-error-bodies-chat)
 defines the surrounding client envelope.
 
 When a refusal is delivered as an HTTP error, both codes default to 429 with `x-should-retry: false`. With `replayRefusalRetryable`
@@ -42,6 +48,8 @@ An uncoded veto retains its error status. Refusal responses omit `Retry-After`.
 
 `src/server/responses/fetch-helpers.ts`, the Google and Kiro attempt wrappers, image-model
 physical sends and native Anthropic Messages passthrough give caller cancellation precedence.
+When a dispatched POST hits the response header deadline in `fetchWithHeaderTimeout`, the proxy logs
+the timeout in milliseconds and the upstream host before refusing to replay the request.
 Kiro and Google classify POST header deadlines using the attempt’s physical-send receipt. The shared classifier accepts the owned deadline reason either as the executor rejection or as the direct cause of its Error. Caller cancellation takes precedence and propagates the caller reason. Before the receipt, Kiro returns HTTP 504 and Google retains its ordinary timeout handling.
 
 Image dispatch distinguishes a deadline before a physical send from one after that POST left;
@@ -80,6 +88,26 @@ directive use fixed text. The original local scope envelope requires the process
 scope presentation marker. Native Chat projects the observed code alongside a nested
 diagnostic and in an HTTP 200 buffered error.
 
+Both Chat surfaces (native `src/server/chat-native.ts` and translated `src/server/chat-completions.ts`)
+type a recognized refusal's client error body `upstream_error`, the type the fixed Responses
+envelope already carries. The refusal is this proxy's no-replay verdict, not a provider
+rate-limit window, so the `rate_limit_error` type `classifyError` derives from the 429 would
+point client backoff at a window nobody observed. The status, code and retry directive above are
+unchanged. For a refusal delivered as an HTTP error, both surfaces copy the refusal code onto the
+request-log row as received: `LOG_ERROR_CODES` lists both codes, so neither collapses to
+`rate_limit_exceeded`. Native Chat's HTTP 200 buffered error still logs `upstream_reset_replay_refused` for either code.
+Both rows record `failureCause: transport-ambiguous`. The condition differs by surface: the
+translated row carries the refusal code as structured upstream evidence, so it derives
+`upstream_failed`; native Chat stores only the message, so its row falls back to the 429 status
+and reads `rate_limited`. That native condition is a known follow-up. `terminalSource: synthetic` needs the
+in-process marker that only the synthesizing transport sets (see
+[resend and quota evidence](#resend-and-quota-evidence)): native Chat reads it with
+`isReplayRefusalResponse` on the response it holds, and translated Chat leaves it to the deferred
+logger. A refusal code read from a wire body, such as a failed Responses envelope relayed from
+another proxy or a Home link, stays upstream evidence. Identical bytes can come from a process
+that wrote the refusal itself, so the code alone cannot show that this process wrote the terminal.
+`tests/server/replay-refusal-parity.test.ts` covers both surfaces, both codes and both provenances.
+
 ## Resend and quota evidence
 
 The synthesizing transport owns the in-process replay-refusal marker. Formatters carry it
@@ -87,6 +115,10 @@ across rewraps. Only the fixed-envelope constructor attests to the client body b
 other rewraps still need client projection. An upstream wire code selects the fixed client
 message and allowlisted headers. A wire directive blocks automatic resends when headers
 arrive. Both signals preserve genuine upstream quota evidence.
+
+The [Auto speed observer](../transports/responses.md#routed-service-tier-capability) records
+the model and tier of an admitted send separately from replay evidence. Neither a speed decision nor an input rewrite
+authorizes a resend.
 
 The shared envelope walker gates retries, credential recovery, same-request fallbacks and
 terminal delivery. It checks the root and response records, their error and last_error records,
@@ -152,6 +184,14 @@ Combo preflight checks both `error` and `last_error` on the root and nested resp
 refusal outranks a generic sibling error. Bare error frames and wrapped failed terminals with
 `retryable: false` bypass caller-supplied recovery classifiers, including opaque-state recovery.
 Usage ownership remains with the native tap or bridge when present.
+
+A vetoed opaque-state refusal is never rebuilt or resent. For xAI's exact HTTP 400 reasoning
+decrypt refusal, `rememberVetoedReasoningCiphertextRejection` in
+`src/server/responses/core-opaque-recovery.ts` records digests of the reasoning ciphertext that
+request sent, keyed to the thread and serving identity for five minutes, and the original failure
+is returned unchanged. A later request from the client omits only those fragments and their item
+ids. Other statuses and wordings record nothing. See
+[xAI ciphertext refusals](../providers/xai-grok.md#reasoning-ciphertext-refusal).
 
 When an emergency compaction attempt carries a replay veto, compaction recovery publishes a
 fixed HTTP or buffered failed-terminal envelope with the applicable client retry directive. Only exact public error
