@@ -1348,6 +1348,7 @@
   "worker-embed.test.ts": "lib",
   "workflow-budget.test.ts": "lib",
   "xai-client.test.ts": "images",
+  "xai-include.test.ts": "adapters/openai",
   "xai-upstream-error.test.ts": "images",
   "xai-video-client.test.ts": "videos",
   "yaml-fragment-source.test.ts": "config",
