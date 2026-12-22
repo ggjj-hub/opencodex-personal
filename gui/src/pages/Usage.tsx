@@ -91,7 +91,7 @@ function UsageWorkspaceBody({
           <UsageSummaryCards summary={data.summary} days={bars} activeDays={activeDays} locale={locale} t={t} />
           <UsageCostSummary summary={data.summary} providers={data.providers} />
           <UsageHeatmapPanel key={`${range}:${customWindow}`} defaultView={defaultView} heatmap={heatmap} bars={bars}
-            totalTokens={data.summary.totalTokens} locale={locale} t={t} />
+            summary={data.summary} locale={locale} t={t} />
         </>
       ),
     },
