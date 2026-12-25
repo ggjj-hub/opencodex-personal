@@ -1,6 +1,6 @@
 # 我的 OpenCodex
 
-独立私有仓库：ggjj-hub/opencodex-personal。官方来源：lidge-jun/opencodex，许可证保留原项目 LICENSE。
+独立个人仓库：ggjj-hub/opencodex-personal（已设为公开 Public）。官方来源：lidge-jun/opencodex，许可证保留原项目 LICENSE。
 
 ## 分支约定
 
